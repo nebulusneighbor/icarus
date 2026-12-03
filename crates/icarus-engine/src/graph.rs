@@ -1,4 +1,5 @@
-use crate::devices::{self, Block, Ctx, Processor};
+use crate::devices::{self, Block, Ctx, Notes, Processor};
+use crate::seq::{Launch, SeqRt};
 use crate::{Curve, ParamSpec, fnv1a};
 use icarus_model::{OUTPUT_NODE, Project};
 use std::collections::{BTreeMap, HashMap};
@@ -21,6 +22,8 @@ pub enum CompileError {
     NoOutput,
     #[error("the routing contains a cycle")]
     Cycle,
+    #[error("clip `{clip}` plays `{node}`, which is missing or doesn't take notes")]
+    ClipTarget { clip: String, node: String },
 }
 
 /// Address of one parameter inside a compiled graph, for realtime updates.
@@ -65,6 +68,7 @@ struct NodeRt {
     param_bufs: Vec<Vec<f32>>,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    seq: Option<SeqRt>,
 }
 
 /// A project compiled into a flat, allocation-free processing schedule.
@@ -90,6 +94,19 @@ impl Graph {
             .map(|(i, id)| (id.clone(), i))
             .collect();
         let output = *index.get(OUTPUT_NODE).ok_or(CompileError::NoOutput)?;
+        for (id, clip) in &project.clips {
+            let takes_notes = project
+                .nodes
+                .get(&clip.node)
+                .and_then(|n| devices::info(&n.kind))
+                .is_some_and(|d| d.notes);
+            if !takes_notes {
+                return Err(CompileError::ClipTarget {
+                    clip: id.clone(),
+                    node: clip.node.clone(),
+                });
+            }
+        }
 
         let mut inputs: Vec<Vec<usize>> = vec![Vec::new(); index.len()];
         for c in &project.connections {
@@ -156,6 +173,7 @@ impl Graph {
                 params,
                 out_l: vec![0.0; MAX_BLOCK],
                 out_r: vec![0.0; MAX_BLOCK],
+                seq: SeqRt::compile(project, id, MAX_BLOCK),
             });
         }
 
@@ -174,6 +192,12 @@ impl Graph {
 
     /// Processes `frames` frames starting at absolute sample position `pos`.
     pub fn process(&mut self, pos: u64, frames: usize) {
+        self.process_at(pos, pos, frames);
+    }
+
+    /// Like [`Graph::process`], with the transport clock (samples since play started) that
+    /// launched Session clips run on. Live playback loops `pos` but never `clock`.
+    pub fn process_at(&mut self, pos: u64, clock: u64, frames: usize) {
         assert!(frames <= MAX_BLOCK, "block of {frames} frames exceeds MAX_BLOCK");
         for &n in &self.order {
             self.sum_l[..frames].fill(0.0);
@@ -198,6 +222,13 @@ impl Graph {
                     *slot = p.current;
                 }
             }
+            if let Some(seq) = &mut node.seq {
+                seq.process(pos, clock, frames, self.ctx.sample_rate);
+            }
+            let notes = node.seq.as_ref().map(|seq| Notes {
+                pitch_hz: &seq.pitch_buf,
+                gate: &seq.gate_buf,
+            });
             node.processor.process(
                 &self.ctx,
                 Block {
@@ -207,6 +238,7 @@ impl Graph {
                     in_r: &self.sum_r,
                     out_l: &mut node.out_l,
                     out_r: &mut node.out_r,
+                    notes,
                 },
             );
         }
@@ -223,6 +255,10 @@ impl Graph {
         (&n.out_l[..frames], &n.out_r[..frames])
     }
 
+    pub fn node_indices(&self) -> HashMap<String, usize> {
+        self.index.clone()
+    }
+
     pub fn node_index(&self, id: &str) -> Option<usize> {
         self.index.get(id).copied()
     }
@@ -237,6 +273,14 @@ impl Graph {
     pub fn set_param(&mut self, addr: ParamAddr, value: f32) {
         let p = &mut self.nodes[addr.node].params[addr.param];
         p.base = p.spec.clamp(f64::from(value)) as f32;
+    }
+
+    /// Sets what a node's Session slots are doing. Realtime-safe; ignored for a node no clip
+    /// plays.
+    pub fn launch(&mut self, node: usize, launch: Launch) {
+        if let Some(seq) = self.nodes.get_mut(node).and_then(|n| n.seq.as_mut()) {
+            seq.launch = launch;
+        }
     }
 
     /// Every parameter's address, keyed by `(node, param)`.

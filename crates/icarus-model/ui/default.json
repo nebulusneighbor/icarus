@@ -16,39 +16,144 @@
     "--radius": "4px"
   },
   "layout": {
-    "columns": "210px 1fr 320px",
-    "rows": "46px 1fr 260px 150px",
+    "columns": "200px 1fr 300px",
+    "rows": "46px 1fr 250px",
     "areas": [
-      ["top", "top", "top"],
-      ["left", "main", "right"],
-      ["left", "bottom", "right"],
-      ["left", "footer", "right"]
+      [
+        "top",
+        "top",
+        "top"
+      ],
+      [
+        "left",
+        "main",
+        "right"
+      ],
+      [
+        "left",
+        "bottom",
+        "right"
+      ]
     ]
   },
   "panels": {
-    "transport": { "type": "transport", "area": "top", "order": 0 },
-    "browser": { "type": "browser", "area": "left", "title": "Browser", "order": 0 },
-    "mixer": { "type": "mixer", "area": "main", "title": "Mixer", "order": 0 },
-    "graph": { "type": "graph", "area": "main", "title": "Graph", "order": 1 },
-    "automation": { "type": "automation", "area": "main", "title": "Automation", "order": 2 },
-    "xy": { "type": "xy-pad", "area": "main", "title": "XY Pad", "order": 3, "props": { "x": "", "y": "" } },
-    "devices": { "type": "devices", "area": "bottom", "title": "Devices", "order": 0 },
-    "inspector": { "type": "inspector", "area": "right", "title": "Inspector", "order": 0 },
-    "log": { "type": "log", "area": "footer", "title": "Activity", "order": 0 }
+    "transport": {
+      "type": "transport",
+      "area": "top",
+      "order": 0
+    },
+    "browser": {
+      "type": "browser",
+      "area": "left",
+      "title": "Browser",
+      "order": 0
+    },
+    "session": {
+      "type": "session",
+      "area": "main",
+      "title": "Session",
+      "order": 0,
+      "view": "session",
+      "props": {
+        "scenes": 8
+      }
+    },
+    "arrangement": {
+      "type": "arrangement",
+      "area": "main",
+      "title": "Arrangement",
+      "order": 0,
+      "view": "arrangement"
+    },
+    "graph": {
+      "type": "graph",
+      "area": "main",
+      "title": "Graph",
+      "order": 1
+    },
+    "xy": {
+      "type": "xy-pad",
+      "area": "main",
+      "title": "XY Pad",
+      "order": 2,
+      "props": {
+        "x": "",
+        "y": ""
+      }
+    },
+    "devices": {
+      "type": "devices",
+      "area": "bottom",
+      "title": "Devices",
+      "order": 0
+    },
+    "automation": {
+      "type": "automation",
+      "area": "bottom",
+      "title": "Automation",
+      "order": 2
+    },
+    "inspector": {
+      "type": "inspector",
+      "area": "right",
+      "title": "Inspector",
+      "order": 0
+    },
+    "log": {
+      "type": "log",
+      "area": "right",
+      "title": "Activity",
+      "order": 1
+    },
+    "clip": {
+      "type": "clip",
+      "area": "bottom",
+      "title": "Clip",
+      "order": 1
+    }
   },
   "tracks": [],
-  "graph": { "positions": {} },
+  "graph": {
+    "positions": {}
+  },
   "keys": {
     " ": "transport.toggle",
+    "tab": "view.toggle",
+    "shift+tab": "view.detail.switch",
+    "ctrl+alt+b": "view.browser",
+    "ctrl+alt+l": "view.detail",
+    "ctrl+alt+m": "view.mixer",
     "ctrl+z": "undo",
     "ctrl+shift+z": "redo",
     "ctrl+y": "redo",
+    "ctrl+t": "track.add",
+    "ctrl+shift+t": "track.add.synth",
+    "ctrl+d": "track.duplicate",
+    "ctrl+r": "track.rename",
+    "delete": "selection.delete",
+    "backspace": "selection.delete",
+    "arrowup": "track.prev",
+    "arrowleft": "track.prev",
+    "arrowdown": "track.next",
+    "arrowright": "track.next",
+    "ctrl+i": "scene.insert",
+    "a": "arrangement.automation",
+    "ctrl+f": "arrangement.follow",
+    "+": "zoom.in",
+    "shift++": "zoom.in",
+    "=": "zoom.in",
+    "-": "zoom.out",
+    "ctrl+s": "project.save",
+    "ctrl+shift+s": "project.save_as",
+    "ctrl+o": "project.open",
     "ctrl+e": "ui.edit",
-    "delete": "selection.delete"
+    "ctrl+shift+m": "clip.insert",
+    "enter": "clip.launch"
   },
   "components": {
     "xy-pad": {
       "description": "Drag one point to move two parameters at once. Pick them in the dropdowns, or set props.x and props.y to \"node.param\"."
     }
-  }
+  },
+  "view": "session"
 }

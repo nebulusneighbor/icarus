@@ -21,6 +21,16 @@ pub struct Block<'a> {
     pub in_r: &'a [f32],
     pub out_l: &'a mut [f32],
     pub out_r: &'a mut [f32],
+    /// For a device that takes notes and has clips playing it: per frame, the note's pitch in
+    /// Hz and its gate (0 silent .. velocity, smoothed so notes never click). `None` when no
+    /// clip targets the node, so it plays freely as before.
+    pub notes: Option<Notes<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Notes<'a> {
+    pub pitch_hz: &'a [f32],
+    pub gate: &'a [f32],
 }
 
 /// DSP for one node. Implementations must be deterministic: output may depend only on
@@ -34,33 +44,40 @@ pub struct DeviceInfo {
     pub kind: &'static str,
     pub description: &'static str,
     pub params: &'static [ParamSpec],
+    /// Whether clips can play this device (it is an instrument).
+    pub notes: bool,
 }
 
 pub static DEVICES: &[DeviceInfo] = &[
     DeviceInfo {
         kind: "osc",
-        description: "Band-limited oscillator morphing from sine to saw. Ignores its input.",
+        description: "Band-limited oscillator morphing from sine to saw. Ignores its input. Clips play it: notes set the pitch and gate the level.",
         params: osc::PARAMS,
+        notes: true,
     },
     DeviceInfo {
         kind: "noise",
-        description: "Seeded white noise. Ignores its input.",
+        description: "Seeded white noise. Ignores its input. Clips play it: notes gate the level.",
         params: noise::PARAMS,
+        notes: true,
     },
     DeviceInfo {
         kind: "filter",
         description: "State-variable filter (lowpass, bandpass or highpass).",
         params: filter::PARAMS,
+        notes: false,
     },
     DeviceInfo {
         kind: "gain",
         description: "Gain and equal-power pan.",
         params: gain::PARAMS,
+        notes: false,
     },
     DeviceInfo {
         kind: "output",
         description: "Sums its inputs. The master node is an output.",
         params: &[],
+        notes: false,
     },
 ];
 

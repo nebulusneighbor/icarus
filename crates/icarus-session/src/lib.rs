@@ -9,7 +9,7 @@ mod events;
 mod paths;
 
 use icarus_analysis::analyze;
-use icarus_engine::{Graph, devices};
+use icarus_engine::{Graph, Launch, devices};
 use icarus_model::{Command, Gesture, OUTPUT_NODE, Project, Request};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -53,6 +53,12 @@ pub trait EngineSink: Send {
     fn position(&self) -> Option<u64> {
         None
     }
+    /// Set what a node's Session slots are doing.
+    fn launch(&mut self, _node: &str, _launch: Launch) {}
+    /// Samples since play started (the clock launched clips run on).
+    fn clock(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// One undoable step: the project as it was before the change, and who made the change.
@@ -77,6 +83,9 @@ pub struct Session {
     sink: Option<Box<dyn EngineSink>>,
     feeds: events::Feeds,
     playing: bool,
+    /// Session clips playing or queued, by instrument node. Live state, like the transport:
+    /// not part of the project and not undoable.
+    launches: BTreeMap<String, Launch>,
 }
 
 impl Session {
@@ -123,6 +132,32 @@ impl Session {
                 "redo": self.redo.iter().rev().map(|s| json!({"client": s.client, "label": s.label})).collect::<Vec<_>>(),
             })),
             Request::Snapshot => Ok(serde_json::to_value(&self.project)?),
+            Request::Get { path } if events::normalize(&path).starts_with("/launched") => {
+                let all = self.launched_value();
+                match events::normalize(&path).strip_prefix("/launched/") {
+                    None => Ok(all),
+                    Some(node) => Ok(all
+                        .get(node)
+                        .cloned()
+                        .unwrap_or(json!({"playing": null, "next": null, "stopping": false}))),
+                }
+            }
+            Request::Set { path, value } if events::normalize(&path).starts_with("/launched") => {
+                let path = events::normalize(&path);
+                let wanted: BTreeMap<String, Option<u32>> = match path.strip_prefix("/launched/") {
+                    Some(node) => BTreeMap::from([(node.to_string(), scene_arg(&value)?)]),
+                    // `/launched` takes {node: scene | null} to launch a whole scene on one bar,
+                    // or null to stop everything.
+                    None if value.is_null() => self.launches.keys().map(|n| (n.clone(), None)).collect(),
+                    None => value
+                        .as_object()
+                        .ok_or_else(|| SessionError::Invalid("/launched takes {node: scene or null}".into()))?
+                        .iter()
+                        .map(|(n, v)| Ok((n.clone(), scene_arg(v)?)))
+                        .collect::<Result<_>>()?,
+                };
+                self.launch(client, wanted)
+            }
             Request::Get { path } if events::normalize(&path).starts_with("/touches") => Ok(self.touches_value()),
             Request::Get { path } if events::normalize(&path).starts_with("/transport") => {
                 let transport = self.transport_value();
@@ -167,6 +202,12 @@ impl Session {
                     .ok_or_else(|| SessionError::Invalid("feed is closed".into()))?;
                 Ok(json!({ "feed": feed, "subscribed": paths }))
             }
+            Request::List { path } if events::normalize(&path) == "/launched" => Ok(json!(
+                self.launches
+                    .keys()
+                    .map(|n| format!("/launched/{n}"))
+                    .collect::<Vec<_>>()
+            )),
             Request::List { path } if events::normalize(&path) == "/transport" => Ok(json!([
                 "/transport/playing",
                 "/transport/live",
@@ -382,10 +423,103 @@ impl Session {
         }
     }
 
+    fn clock(&self) -> u64 {
+        self.sink.as_ref().and_then(|s| s.clock()).unwrap_or(0)
+    }
+
+    /// Every node's launch state, resolved at the current clock.
+    fn launched_value(&self) -> Value {
+        let clock = self.clock();
+        let mut out = serde_json::Map::new();
+        for (node, launch) in &self.launches {
+            let mut l = *launch;
+            if self.playing {
+                l.resolve(clock);
+            }
+            out.insert(node.clone(), launch_json(&l));
+        }
+        Value::Object(out)
+    }
+
+    /// Launches (or, for `None`, stops) Session clips. Changes wait for the next bar, as Live's
+    /// default launch quantization does. Launching while stopped starts the transport.
+    fn launch(&mut self, client: &str, wanted: BTreeMap<String, Option<u32>>) -> Result<Value> {
+        for (node, scene) in &wanted {
+            if let Some(scene) = scene
+                && !self
+                    .project
+                    .clips
+                    .values()
+                    .any(|c| &c.node == node && c.scene == Some(*scene))
+            {
+                return invalid(format!("`{node}` has no clip in scene {scene}"));
+            }
+        }
+        let clock = self.clock();
+        let bar = ((4.0 * 60.0 / self.project.tempo_bpm.max(1.0)) * f64::from(self.project.sample_rate))
+            .round()
+            .max(1.0) as u64;
+        let at = if self.playing { clock.div_ceil(bar) * bar } else { 0 };
+        let mut changes = Vec::new();
+        let mut any_start = false;
+        for (node, scene) in wanted {
+            let mut l = self.launches.get(&node).copied().unwrap_or_default();
+            if self.playing {
+                l.resolve(clock);
+                l.next = match (scene, l.playing) {
+                    // Stopping what isn't playing just drops a queued launch.
+                    (None, None) => None,
+                    (s, _) => Some((s, at)),
+                };
+            } else {
+                l = Launch {
+                    playing: None,
+                    next: scene.map(|s| (Some(s), 0)),
+                };
+            }
+            any_start |= scene.is_some();
+            if let Some(sink) = &mut self.sink {
+                sink.launch(&node, l);
+            }
+            changes.push(Change {
+                path: format!("/launched/{node}"),
+                value: launch_json(&l),
+                normalized: None,
+            });
+            if l.is_idle() {
+                self.launches.remove(&node);
+            } else {
+                self.launches.insert(node, l);
+            }
+        }
+        self.feeds.emit(client, "launch", changes);
+        if any_start && !self.playing {
+            self.set_playing(client, true)?;
+        }
+        Ok(json!({ "at_clock": at, "launched": self.launched_value() }))
+    }
+
     fn set_playing(&mut self, client: &str, playing: bool) -> Result<Value> {
         self.playing = playing;
         if let Some(sink) = &mut self.sink {
             sink.set_playing(playing);
+        }
+        if !playing && !self.launches.is_empty() {
+            // Stopping the transport stops every Session clip, as in Live.
+            let stopped: Vec<Change> = std::mem::take(&mut self.launches)
+                .into_keys()
+                .map(|node| {
+                    if let Some(sink) = &mut self.sink {
+                        sink.launch(&node, Launch::default());
+                    }
+                    Change {
+                        path: format!("/launched/{node}"),
+                        value: Value::Null,
+                        normalized: None,
+                    }
+                })
+                .collect();
+            self.feeds.emit(client, "stop clips", stopped);
         }
         let label = if playing { "play" } else { "stop" };
         self.feeds.emit(
@@ -446,6 +580,25 @@ impl Session {
             "taps": taps,
             "wav_path": wav_path,
         }))
+    }
+}
+
+fn launch_json(l: &Launch) -> Value {
+    json!({
+        "playing": l.playing.map(|(s, _)| s),
+        "next": l.next.and_then(|(s, _)| s),
+        "stopping": matches!(l.next, Some((None, _))),
+    })
+}
+
+fn scene_arg(v: &Value) -> Result<Option<u32>> {
+    match v {
+        Value::Null => Ok(None),
+        v => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| SessionError::Invalid("a launch takes a scene number, or null to stop".into())),
     }
 }
 

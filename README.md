@@ -4,7 +4,7 @@ An open, modular DAW for Linux, built from scratch so that **agents, people, con
 
 Every part of the signal chain is raw, addressable and changeable through one protocol. No client has a private API, not even the GUI. An agent can do anything a person can, with the same fingers: it touches a knob, moves it, hears the result live, and lets go. It can also experiment before touching anything: it forks the project, renders dozens of variants in parallel, and measures what each parameter does to the sound.
 
-> **Status: early prototype.** The core works: a deterministic engine, live PipeWire playback, transactions, gestures, undo with attribution, the path tree, change events with subscriptions, offline forked rendering and probing, MCP, OSC, WebSocket and JSON-socket adapters, and two GUIs (a native desktop app and a browser GUI) that are both rewritable data. There's no MIDI or sequencer yet. See [ROADMAP](#roadmap).
+> **Status: early prototype.** The core works: a deterministic engine, live PipeWire playback, transactions, gestures, undo with attribution, the path tree, change events with subscriptions, offline forked rendering and probing, MCP, OSC, WebSocket and JSON-socket adapters, and two GUIs (a native desktop app and a browser GUI) that are both rewritable data. It has a clip sequencer (Session and Arrangement clips with a piano roll) but no MIDI input yet. See [ROADMAP](#roadmap).
 
 ![The native Icarus app with a "Macros" panel an agent composed from data: a knob and an XY pad driving the synth](docs/app.png)
 
@@ -91,7 +91,52 @@ Custom panels run in a sandboxed iframe and can do exactly what any client can (
 
 In either GUI, **Edit UI** (Ctrl+E) exposes the same thing to people: add, move and remove panels, edit the layout, theme and keys as JSON, or write a new panel and see it live. The **Inspector** shows the whole session as the path tree, and you can edit any value there. To hack on the built-in panels themselves, run `icarus gui --gui-dir crates/icarus/gui` and reload the page after each edit.
 
-The built-in panels, in both GUIs, are Transport, Browser, Mixer, Devices, Graph (patch anything to anything), Automation, Inspector, Activity and Controls. The browser GUI also has the XY Pad custom panel.
+The built-in panels, in both GUIs, are Transport, Browser, Session, Arrangement, Mixer, Devices, Graph (patch anything to anything), Automation, Inspector, Activity and Controls. The browser GUI also has the XY Pad custom panel.
+
+### Session and Arrangement views
+
+The stock layout follows Ableton Live: a Session view (track columns of clip slots with scene launchers on the master column, and the mixer underneath) and an Arrangement view (bar ruler with the loop brace, one lane per track with its header on the right, automation lanes in automation mode). Tab switches between them. A panel with `"view": "session"` or `"view": "arrangement"` shows only in that view; panels without one show in both. Each window keeps its own view and starts in `/ui/view`. In the browser GUI, Session and Arrangement currently show the Mixer and Automation panels, and Clip shows a list of clips with launch buttons and their notes as JSON.
+
+### Clips and the sequencer
+
+A clip is a list of notes for one instrument node (`osc` or `noise`): in a Session slot (`scene`) or on the Arrangement timeline (`start_beats`). In the native app:
+
+- **Session:** double-click an empty slot (or Ctrl+Shift+M) to make a one-bar clip. Click a clip's triangle (or select it and press Enter) to launch it: it starts on the next bar and loops. The square under a column stops that track; the master column's triangles launch a whole scene; Stop All Clips stops everything. Launching while stopped starts the transport, and stopping the transport stops every clip.
+- **Arrangement:** double-click a lane to make a clip at that bar, drag a clip to move it (it snaps to beats). Arrangement clips play every time the loop passes them and are part of every offline render, so agents can render and probe them.
+- **Clip panel** (in the detail view, like Live's Clip View): a piano roll. Click to draw a note one grid step long (drag to stretch it), drag a note to move it, drag its right edge to resize it, right-click to delete it. Set the length and the grid (1 bar down to 1/32) in its header.
+
+An instrument plays freely (a drone, as before) until a clip targets it; from then on its clips gate it and set its pitch. While a Session clip plays on a node, that node's Arrangement clips are ignored, as in Live. Each instrument is one monophonic voice for now: in a chord, the latest note wins.
+
+```jsonc
+{"type": "set", "path": "/clips/riff", "value": {"node": "t1_osc", "scene": 0, "length_beats": 4,
+  "notes": [{"start": 0, "length": 0.5, "pitch": 60}, {"start": 1, "length": 0.5, "pitch": 63, "velocity": 0.8}]}}
+{"type": "set", "path": "/launched/t1_osc", "value": 0}       // launch on the next bar; null stops
+{"type": "set", "path": "/launched", "value": {"t1_osc": 2, "t2_noise": null}}   // a scene, on one bar
+```
+
+The default `/ui/keys` follow Live's:
+
+| Key | Action |
+|---|---|
+| Space | Play / stop |
+| Tab | Session ⇄ Arrangement |
+| Shift+Tab | Cycle the detail view (Devices ⇄ Automation) |
+| Ctrl+Alt+B / Ctrl+Alt+L / Ctrl+Alt+M | Show or hide the browser / detail view / mixer |
+| Ctrl+T / Ctrl+Shift+T | Add an empty track / a synth track |
+| Ctrl+D, Ctrl+R, Delete | Duplicate, rename, delete the selected track |
+| ↑ ↓ ← → | Select the previous or next track |
+| A | Automation mode in Arrangement |
+| + / − , Ctrl+wheel, Shift+wheel | Zoom and scroll the Arrangement |
+| Ctrl+F | Follow the playhead |
+| Ctrl+I | Insert a scene |
+| Ctrl+Shift+M | New clip on the selected track (next free slot, or after its last Arrangement clip) |
+| Enter | Launch the selected Session clip |
+| Ctrl+D, Delete (with a clip selected) | Duplicate or delete the clip |
+| Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y | Undo, redo |
+| Ctrl+S, Ctrl+Shift+S, Ctrl+O | Save, save as, open |
+| Ctrl+E | Edit UI (Live uses this for splitting clips, which Icarus doesn't have) |
+
+Browsers keep Ctrl+T and Ctrl+Shift+T for themselves, so those two only work in the native app.
 
 ## Connect anything
 
@@ -130,6 +175,9 @@ You can then ask it, for example, to "build a bass patch, probe the filter, and 
 /connections
 /devices/<kind>
 /ui/...                                  the GUI itself: layout, panels, tracks, theme, keys, components
+/clips/<id>                              {node, name, scene | start_beats, length_beats, notes}; null removes
+/clips/<id>/<field>                      any field, settable
+/launched/<node>                         Session clip playing or queued; set a scene to launch, null to stop
 /touches                                 who is holding which control right now
 /transport/{playing,live,position_s}     set playing to true to start playback
 ```
@@ -183,7 +231,7 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) for the design rules and how to extend e
 
 - **Live meters and taps as subscribable paths** (levels and spectra streamed to VR and agents).
 - **Authentication** for the network adapters.
-- **Clips, MIDI and a sequencer**, plus a clip grid and piano roll in the GUI.
+- **MIDI in and out**, polyphonic instruments, and clips for audio.
 - **Device plugins:** CLAP and LV2 hosting out of process, and WASM/Faust devices that agents can write and hot-load.
 - **State-preserving graph swaps** (today a structural edit resets DSP state and can click).
 - **Differentiable twins** of built-in devices, for gradient-based matching ("make it sound like this reference").

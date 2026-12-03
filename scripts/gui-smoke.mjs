@@ -143,7 +143,7 @@ try {
   check("agent's move updates the GUI knob in place", !!(await until(() => evaluate(`document.querySelector('[data-param="${osc}/freq"] .knob-value')?.textContent === '440 Hz'`))));
 
   // The person drags the mixer fader; the agent sees it attributed to the GUI.
-  await evaluate(`[...document.querySelectorAll('.tab')].find(t => t.textContent === 'Mixer').click()`);
+  await evaluate(`[...document.querySelectorAll('.tab')].find(t => t.textContent === 'Session').click()`);
   const box = await until(() => evaluate(`(() => { const r = document.querySelector('.fader .fader-slot')?.getBoundingClientRect(); return r && r.height > 0 ? {x: r.x + r.width / 2, y: r.y + r.height / 2} : null })()`));
   const before = await ask({ type: "get", path: `/nodes/${tracks[0].mix}/params/gain` });
   await mouse("mousePressed", box.x, box.y);

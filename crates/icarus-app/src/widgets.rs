@@ -213,6 +213,50 @@ pub fn fader(ui: &mut Ui, s: &mut Studio, node: &str, param: &str, height: f32, 
     resp.on_hover_text(hover_text(s, node, param))
 }
 
+/// A thin horizontal slider with the value written on it, like the volume and pan fields in
+/// Live's track headers. Drag sideways to move it.
+pub fn slim(ui: &mut Ui, s: &mut Studio, node: &str, param: &str, width: f32, color: Color32) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+    let id = ui.make_persistent_id(("slim", node, param));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    drive(s, ui, &resp, node, param, (width * 1.5).max(60.0), false);
+    describe(&resp, s, node, param);
+
+    let p = s.pal;
+    let painter = ui.painter_at(rect);
+    let Some(spec) = s.m.spec(node, param) else { return resp };
+    let value = s.m.value(node, param);
+    let n = spec.normalize(value) as f32;
+    painter.rect_filled(rect, 2.0, p.bg);
+    let fill = if s.m.automated(node, param) { p.accent2 } else { color };
+    if spec.min < 0.0 && spec.max > 0.0 && spec.unit != "dB" {
+        // Bipolar (pan): fill from the centre.
+        let mid = rect.left() + rect.width() * spec.normalize(0.0) as f32;
+        let at = rect.left() + rect.width() * n;
+        let (a, b) = if at < mid { (at, mid) } else { (mid, at) };
+        painter.rect_filled(
+            Rect::from_min_max(pos2(a, rect.top()), pos2(b.max(a + 1.0), rect.bottom())),
+            2.0,
+            fill.linear_multiply(0.7),
+        );
+    } else {
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * n, rect.bottom())),
+            2.0,
+            fill.linear_multiply(0.7),
+        );
+    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        spec.format(value),
+        FontId::monospace(10.0),
+        p.text,
+    );
+    holder_ring(s, ui, rect, node, param);
+    resp.on_hover_text(hover_text(s, node, param))
+}
+
 /// Two parameters on one pad. Each axis is "node.param"; either may be empty.
 pub fn xy(ui: &mut Ui, s: &mut Studio, x: &str, y: &str, size: f32) -> Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());

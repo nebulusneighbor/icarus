@@ -51,6 +51,8 @@ export default function transport(el, ctx) {
         : null,
       presence,
       name,
+      h("button", { class: ctx.view !== "arrangement" ? "primary" : "", title: "Session view (Tab)", onclick: ctx.actions["view.session"] }, "Session"),
+      h("button", { class: ctx.view === "arrangement" ? "primary" : "", title: "Arrangement view (Tab)", onclick: ctx.actions["view.arrangement"] }, "Arrangement"),
       h("button", { class: ctx.editing ? "primary" : "", title: "Rearrange and rewrite the interface (Ctrl+E)", onclick: ctx.actions["ui.edit"] }, ctx.editing ? "Done" : "Edit UI"),
       status,
     ),

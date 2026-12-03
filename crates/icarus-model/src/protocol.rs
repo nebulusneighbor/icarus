@@ -46,6 +46,11 @@ pub enum Command {
     SetSeed {
         seed: u64,
     },
+    /// Create or replace a clip; `None` removes it.
+    SetClip {
+        id: String,
+        clip: Option<crate::Clip>,
+    },
     /// Write any part of the GUI document. `path` is relative to `/ui`, e.g. `/panels/mixer/area`.
     /// Missing objects along the way are created; `null` removes the key.
     SetUi {

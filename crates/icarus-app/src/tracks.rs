@@ -166,6 +166,74 @@ pub fn delete_track(m: &Mirror, index: usize) -> Option<Vec<Command>> {
     Some(cmds)
 }
 
+/// A copy of track `index` right after it: every device and the mix, with their settings and
+/// automation, on new node ids. Later tracks move down one place, as in Live.
+pub fn duplicate_track(m: &Mirror, index: usize) -> Option<(String, Vec<Command>)> {
+    let all = m.tracks();
+    let track = all.get(index)?.clone();
+    let n = all.len() + 1;
+    let id = unique_id(m, &format!("t{n}"));
+    let mut taken: HashSet<String> = m.project.nodes.keys().cloned().collect();
+    let mut fresh = |base: String| {
+        let id = if taken.contains(&base) {
+            (2..)
+                .map(|i| format!("{base}{i}"))
+                .find(|c| !taken.contains(c))
+                .expect("unbounded")
+        } else {
+            base
+        };
+        taken.insert(id.clone());
+        id
+    };
+    let mut cmds = Vec::new();
+    let copy = |from: &str, to: &str, cmds: &mut Vec<Command>| -> Option<()> {
+        let node = m.project.nodes.get(from)?;
+        cmds.push(Command::AddNode {
+            id: to.into(),
+            kind: node.kind.clone(),
+            params: node.params.clone(),
+        });
+        for (param, points) in &node.automation {
+            cmds.push(Command::SetAutomation {
+                node: to.into(),
+                param: param.clone(),
+                points: points.clone(),
+            });
+        }
+        Some(())
+    };
+    let mix = fresh(format!("{id}_mix"));
+    copy(&track.mix, &mix, &mut cmds)?;
+    let mut devices = Vec::new();
+    for d in &track.devices {
+        let kind = m.project.nodes.get(d).map(|n| n.kind.clone())?;
+        let new = fresh(format!("{id}_{kind}"));
+        copy(d, &new, &mut cmds)?;
+        devices.push(new);
+    }
+    cmds.extend(
+        edges(&chain(&devices, &mix))
+            .into_iter()
+            .map(|(from, to)| Command::Connect { from, to }),
+    );
+    cmds.push(Command::Connect {
+        from: mix.clone(),
+        to: OUTPUT_NODE.into(),
+    });
+    let name = format!("{} copy", track.name);
+    let mut list: Vec<serde_json::Value> = m.project.ui["tracks"].as_array().cloned().unwrap_or_default();
+    list.insert(
+        index + 1,
+        json!({ "id": id, "name": name, "color": track.color, "devices": devices, "mix": mix }),
+    );
+    cmds.push(Command::SetUi {
+        path: "/tracks".into(),
+        value: json!(list),
+    });
+    Some((format!("duplicate {}", track.name), cmds))
+}
+
 pub fn track_of(m: &Mirror, node: &str) -> Option<usize> {
     m.tracks()
         .iter()

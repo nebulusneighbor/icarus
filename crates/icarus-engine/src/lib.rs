@@ -10,8 +10,10 @@ mod graph;
 mod params;
 mod realtime;
 mod seed;
+mod seq;
 
 pub use graph::{CompileError, Graph, MAX_BLOCK, ParamAddr};
 pub use params::{Curve, ParamSpec};
 pub use realtime::{EngineHandle, EngineMsg, RealtimeEngine, realtime_pair};
 pub use seed::fnv1a;
+pub use seq::Launch;

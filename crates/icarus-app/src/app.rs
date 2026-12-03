@@ -1,10 +1,12 @@
 //! The window: builds itself every frame from the /ui document, exactly like the browser GUI.
 
+use crate::clips;
 use crate::layout;
 use crate::link::Link;
 use crate::mirror::Mirror;
 use crate::panels;
 use crate::theme::Palette;
+use crate::tracks;
 use eframe::egui::{self, Align, Align2, Color32, Event, Layout, RichText, Sense, Stroke, Ui, UiBuilder, vec2};
 use icarus_model::{Command, Request};
 use serde_json::Value;
@@ -21,10 +23,30 @@ pub struct Drag {
     pub travel: f32,
 }
 
+/// Live's two main views. Panels with `"view": "session"` or `"view": "arrangement"` in /ui
+/// show only in that view; panels without one show in both. Each window has its own view, the
+/// way each Live window does, and starts in /ui/view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Session,
+    Arrangement,
+}
+
+impl View {
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Session => "session",
+            View::Arrangement => "arrangement",
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Selection {
     pub track: Option<usize>,
     pub node: Option<String>,
+    /// A clip picked in the Session grid or Arrangement; the Clip panel edits it.
+    pub clip: Option<String>,
 }
 
 /// An open editor for any path, as JSON (or raw text for multi-line strings such as code).
@@ -71,7 +93,17 @@ pub struct Studio {
     pub log_open: BTreeSet<u64>,
     pub graph_drag: Option<panels::graph::GraphDrag>,
     pub lane: Option<String>,
-    pub lane_drag: Option<usize>,
+    /// The envelope point being dragged, as (`"node.param"`, index).
+    pub lane_drag: Option<(String, usize)>,
+    pub view: View,
+    /// Areas folded away with Ctrl+Alt+B (browser) or Ctrl+Alt+L (detail view).
+    pub hidden: BTreeSet<String>,
+    /// Mixer section in Session view and volume/pan in Arrangement headers (Ctrl+Alt+M).
+    pub show_mixer: bool,
+    pub arr: panels::arrangement::ArrangementState,
+    pub roll: panels::clip::RollState,
+    /// Where Ctrl+S saves, once the project has been saved or opened.
+    pub project_path: Option<String>,
     /// Where the browser GUI for this session lives, if it is being served.
     pub web_url: Option<String>,
     last_poll: Instant,
@@ -81,7 +113,11 @@ pub struct Studio {
 impl Studio {
     pub fn new(mut link: Link, web_url: Option<String>) -> Result<Self, String> {
         let m = Mirror::load(&mut link)?;
-        Ok(Self {
+        let view = match m.project.ui["view"].as_str() {
+            Some("arrangement") => View::Arrangement,
+            _ => View::Session,
+        };
+        let mut studio = Self {
             pal: Palette::from_ui(&m.project.ui),
             link,
             m,
@@ -97,10 +133,81 @@ impl Studio {
             graph_drag: None,
             lane: None,
             lane_drag: None,
+            view,
+            hidden: BTreeSet::new(),
+            show_mixer: true,
+            arr: Default::default(),
+            roll: Default::default(),
+            project_path: None,
             web_url,
             last_poll: Instant::now(),
             applied_theme: None,
-        })
+        };
+        studio.set_view(view);
+        Ok(studio)
+    }
+
+    fn panel_visible(&self, panel: &Value) -> bool {
+        panel["view"].as_str().is_none_or(|v| v == self.view.name())
+    }
+
+    /// Switches view and brings each area's panel for that view to the front.
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+        let mut fronts = Vec::new();
+        if let Some(panels) = self.m.project.ui["panels"].as_object() {
+            for (id, panel) in panels {
+                if panel["view"].as_str() == Some(view.name()) {
+                    fronts.push((panel["area"].as_str().unwrap_or("").to_string(), id.clone()));
+                }
+            }
+        }
+        for (area, id) in fronts {
+            self.tabs.insert(area, id);
+        }
+    }
+
+    /// The area holding the first panel of `kind`, e.g. the browser's.
+    pub fn area_of_type(&self, kind: &str) -> Option<String> {
+        self.m.project.ui["panels"]
+            .as_object()?
+            .values()
+            .find(|p| p["type"] == kind)
+            .and_then(|p| p["area"].as_str())
+            .map(str::to_string)
+    }
+
+    fn toggle_area(&mut self, kind: &str) {
+        if let Some(area) = self.area_of_type(kind)
+            && !self.hidden.remove(&area)
+        {
+            self.hidden.insert(area);
+        }
+    }
+
+    /// Live's Shift+Tab flips the detail view between Clip and Device; here it cycles the
+    /// panels in the detail area (Devices, Automation, ...).
+    fn cycle_area(&mut self, kind: &str) {
+        let Some(area) = self.area_of_type(kind) else { return };
+        self.hidden.remove(&area);
+        let mut ids: Vec<(f64, String)> = self.m.project.ui["panels"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, p)| p["area"] == area.as_str() && self.panel_visible(p))
+            .map(|(id, p)| (p["order"].as_f64().unwrap_or(0.0), id.clone()))
+            .collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if ids.is_empty() {
+            return;
+        }
+        let at = self
+            .tabs
+            .get(&area)
+            .and_then(|t| ids.iter().position(|(_, id)| id == t))
+            .unwrap_or(0);
+        let next = ids[(at + 1) % ids.len()].1.clone();
+        self.tabs.insert(area, next);
     }
 
     pub fn frame(&mut self, ui: &mut Ui) {
@@ -109,10 +216,11 @@ impl Studio {
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, self.pal.border);
-        let areas = layout::areas(&self.m.project.ui["layout"], full);
+        let hidden: Vec<String> = self.hidden.iter().cloned().collect();
+        let areas = layout::areas(&layout::collapse(&self.m.project.ui["layout"], &hidden), full);
         let mut by_area: HashMap<String, Vec<(String, Value)>> = HashMap::new();
         if let Some(panels) = self.m.project.ui["panels"].as_object() {
-            for (id, panel) in panels {
+            for (id, panel) in panels.iter().filter(|(_, p)| self.panel_visible(p)) {
                 let area = panel["area"].as_str().unwrap_or("").to_string();
                 by_area.entry(area).or_default().push((id.clone(), panel.clone()));
             }
@@ -126,6 +234,9 @@ impl Studio {
             });
         }
         for (name, rect) in areas {
+            if self.hidden.contains(&name) {
+                continue;
+            }
             let panels = by_area.remove(&name).unwrap_or_default();
             self.area(ui, &name, rect, panels);
         }
@@ -177,7 +288,19 @@ impl Studio {
 
     /// Key bindings from /ui/keys, e.g. {"ctrl+z": "undo"}, shared with the browser GUI.
     fn keys(&mut self, ui: &Ui) {
-        if ui.ctx().egui_wants_keyboard_input() {
+        // Tab switches views here, as in Live, so it must not also walk keyboard focus into
+        // a widget (egui moves focus on Tab before this runs, so undo that first).
+        let tab = ui.input(|i| i.key_pressed(egui::Key::Tab));
+        if tab && self.m.project.ui["keys"]["tab"].is_string() {
+            ui.ctx().memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        // Only typing blocks shortcuts. A button that took focus doesn't.
+        if ui.ctx().text_edit_focused() {
             return;
         }
         let events = ui.input(|i| i.events.clone());
@@ -192,8 +315,15 @@ impl Studio {
             else {
                 continue;
             };
+            // Names follow the browser's KeyboardEvent.key, so one /ui/keys serves both GUIs.
             let name = match key.name() {
                 "Space" => " ".to_string(),
+                "Up" | "Down" | "Left" | "Right" => format!("arrow{}", key.name().to_lowercase()),
+                "Plus" => "+".into(),
+                "Minus" => "-".into(),
+                "Equals" => "=".into(),
+                "Comma" => ",".into(),
+                "Period" => ".".into(),
                 other => other.to_lowercase(),
             };
             let combo: Vec<&str> = [
@@ -227,16 +357,180 @@ impl Studio {
             }
             "ui.edit" => self.editing = !self.editing,
             "selection.delete" => {
-                if let Some(id) = self.sel.node.clone().filter(|id| id != "master") {
+                if let Some(id) = self.sel.clip.clone().filter(|c| self.m.project.clips.contains_key(c)) {
+                    clips::delete(self, &id);
+                } else if let Some(id) = self.sel.node.clone().filter(|id| id != "master") {
                     self.link.tx(format!("remove {id}"), vec![Command::RemoveNode { id }]);
+                } else if let Some(i) = self.sel.track
+                    && let Some(cmds) = tracks::delete_track(&self.m, i)
+                {
+                    let name = self.m.tracks()[i].name.clone();
+                    if self.link.tx(format!("delete {name}"), cmds).is_some() {
+                        let left = self.m.tracks().len().saturating_sub(1);
+                        self.sel.track = i.checked_sub(1).or((left > 0).then_some(0));
+                    }
                 }
+            }
+            "view.toggle" => self.set_view(match self.view {
+                View::Session => View::Arrangement,
+                View::Arrangement => View::Session,
+            }),
+            "view.session" => self.set_view(View::Session),
+            "view.arrangement" => self.set_view(View::Arrangement),
+            "view.browser" => self.toggle_area("browser"),
+            "view.detail" => self.toggle_area("devices"),
+            "view.inspector" => self.toggle_area("inspector"),
+            "view.detail.switch" => self.cycle_area("devices"),
+            "view.mixer" => self.show_mixer = !self.show_mixer,
+            "track.add" | "track.add.synth" => {
+                let instrument = (action == "track.add.synth").then_some("osc");
+                let (label, cmds) = tracks::add_track(&self.m, instrument);
+                let index = self.m.tracks().len();
+                if self.link.tx(label, cmds).is_some() {
+                    self.select(Some(index), None);
+                }
+            }
+            "track.duplicate"
+                if self
+                    .sel
+                    .clip
+                    .as_ref()
+                    .is_some_and(|c| self.m.project.clips.contains_key(c)) =>
+            {
+                let id = self.sel.clip.clone().expect("checked");
+                clips::duplicate(self, &id);
+            }
+            "clip.insert" => match self.selected_instrument() {
+                Some(node) => {
+                    if self.view == View::Arrangement {
+                        let end = self
+                            .m
+                            .project
+                            .clips
+                            .values()
+                            .filter(|c| c.node == node)
+                            .filter_map(|c| c.start_beats.map(|b| b + c.length_beats))
+                            .fold(0.0, f64::max);
+                        clips::add_arrangement(self, &node, (end / 4.0).ceil() * 4.0);
+                    } else {
+                        let free = (0..1024).find(|r| self.m.slot(&node, *r).is_none()).unwrap_or(0);
+                        clips::add_session(self, &node, free);
+                    }
+                }
+                None => self
+                    .link
+                    .toast("Select a track with an instrument (e.g. a synth track) first."),
+            },
+            "clip.launch" => {
+                if let Some(c) = self.sel.clip.as_ref().and_then(|c| self.m.project.clips.get(c))
+                    && let Some(scene) = c.scene
+                {
+                    let node = c.node.clone();
+                    clips::launch(self, &node, Some(scene));
+                }
+            }
+            "clip.stop_all" => clips::stop_all(self),
+            "track.duplicate" => match self.sel.track.and_then(|i| tracks::duplicate_track(&self.m, i)) {
+                Some((label, cmds)) => {
+                    if self.link.tx(label, cmds).is_some() {
+                        self.sel.track = self.sel.track.map(|i| i + 1);
+                    }
+                }
+                None => self.link.toast("Select a track to duplicate."),
+            },
+            "track.rename" => panels::session::rename_selected(self),
+            "track.prev" | "track.next" => {
+                let n = self.m.tracks().len();
+                if n > 0 {
+                    let i = match (self.sel.track, action == "track.next") {
+                        (None, _) => 0,
+                        (Some(i), true) => (i + 1).min(n - 1),
+                        (Some(i), false) => i.saturating_sub(1),
+                    };
+                    self.select(Some(i), None);
+                }
+            }
+            "scene.insert" => {
+                let session = self.m.project.ui["panels"].as_object().and_then(|p| {
+                    p.iter()
+                        .find(|(_, v)| v["type"] == "session")
+                        .map(|(id, v)| (id.clone(), v.clone()))
+                });
+                if let Some((id, panel)) = session {
+                    let n = panels::session::scenes(&panel) + 1;
+                    self.link
+                        .set(&format!("/ui/panels/{id}/props/scenes"), serde_json::json!(n));
+                }
+            }
+            "arrangement.automation" => {
+                self.arr.automation = !self.arr.automation;
+                if self.arr.automation {
+                    self.set_view(View::Arrangement);
+                }
+            }
+            "arrangement.follow" => self.arr.follow = !self.arr.follow,
+            "zoom.in" => self.arr.zoom_by(1.5),
+            "zoom.out" => self.arr.zoom_by(1.0 / 1.5),
+            "project.save" => match self.project_path.clone() {
+                Some(path) => {
+                    if self.link.run(Request::Save { path: path.clone() }).is_some() {
+                        self.link.toast(format!("Saved {path}"));
+                    }
+                }
+                None => self.action("project.save_as"),
+            },
+            "project.save_as" => {
+                self.prompt = Some(Prompt {
+                    title: "Save project to".into(),
+                    text: self.project_path.clone().unwrap_or_else(|| "song.icarus.json".into()),
+                    action: PromptAction::Save,
+                })
+            }
+            "project.open" => {
+                self.prompt = Some(Prompt {
+                    title: "Load project from".into(),
+                    text: self.project_path.clone().unwrap_or_else(|| "song.icarus.json".into()),
+                    action: PromptAction::Load,
+                })
             }
             other => self.link.toast(format!("unknown action `{other}`")),
         }
     }
 
     pub fn select(&mut self, track: Option<usize>, node: Option<String>) {
-        self.sel = Selection { track, node };
+        self.sel = Selection {
+            track,
+            node,
+            clip: None,
+        };
+    }
+
+    /// Selects a clip and its track, and brings the Clip panel to the front, as clicking a
+    /// clip in Live opens Clip View.
+    pub fn select_clip(&mut self, id: &str) {
+        let node = self.m.project.clips.get(id).map(|c| c.node.clone());
+        // A clip made a moment ago may not have reached the mirror yet: keep the track then.
+        let track = node.and_then(|n| tracks::track_of(&self.m, &n)).or(self.sel.track);
+        self.sel = Selection {
+            track,
+            node: None,
+            clip: Some(id.to_string()),
+        };
+        let front = self.m.project.ui["panels"].as_object().and_then(|p| {
+            p.iter()
+                .find(|(_, v)| v["type"] == "clip")
+                .map(|(id, v)| (v["area"].as_str().unwrap_or("").to_string(), id.clone()))
+        });
+        if let Some((area, id)) = front {
+            self.hidden.remove(&area);
+            self.tabs.insert(area, id);
+        }
+    }
+
+    /// The selected track's instrument node, if it has one.
+    pub fn selected_instrument(&self) -> Option<String> {
+        let t = self.m.tracks().get(self.sel.track?)?.clone();
+        self.m.instrument(&t)
     }
 
     fn area(&mut self, ui: &mut Ui, name: &str, rect: egui::Rect, panels: Vec<(String, Value)>) {
@@ -326,6 +620,9 @@ impl Studio {
         match kind {
             _ if has_source => panels::web::show(ui, self, kind, "is a custom panel written as web code"),
             "browser" => panels::browser::show(ui, self),
+            "session" => panels::session::show(ui, self, panel),
+            "clip" => panels::clip::show(ui, self),
+            "arrangement" => panels::arrangement::show(ui, self),
             "mixer" => panels::mixer::show(ui, self),
             "devices" => panels::devices::show(ui, self),
             "graph" => panels::graph::show(ui, self),
@@ -441,10 +738,13 @@ impl Studio {
             PromptAction::Save => {
                 if self.link.run(Request::Save { path: text.clone() }).is_some() {
                     self.link.toast(format!("Saved {text}"));
+                    self.project_path = Some(text);
                 }
             }
             PromptAction::Load => {
-                self.link.run(Request::Load { path: text });
+                if self.link.run(Request::Load { path: text.clone() }).is_some() {
+                    self.project_path = Some(text);
+                }
             }
             PromptAction::RenameTrack(i) => {
                 self.link.set(&format!("/ui/tracks/{i}/name"), Value::String(text));

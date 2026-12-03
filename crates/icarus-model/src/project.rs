@@ -17,6 +17,10 @@ pub struct Project {
     pub length_s: f64,
     pub nodes: BTreeMap<NodeId, Node>,
     pub connections: Vec<Connection>,
+    /// Note clips, by id. Each plays one instrument node, from a Session slot or from a place
+    /// on the Arrangement timeline.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clips: BTreeMap<String, Clip>,
     /// The GUI's own document: layout, panels, tracks, theme, key bindings and custom panel
     /// code. The engine ignores it, and any client may rewrite any part of it.
     #[serde(default = "default_ui")]
@@ -49,6 +53,50 @@ pub struct AutoPoint {
     pub value: f64,
 }
 
+/// A clip of notes for one instrument node, like a MIDI clip in Live.
+///
+/// A clip lives in exactly one place: a Session slot (`scene`, the slot row) or the Arrangement
+/// timeline (`start_beats`). Session clips loop while launched; Arrangement clips play once, at
+/// their place, every time the loop passes them, and are part of every offline render.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    /// The instrument node the notes play (a device that takes notes, e.g. `osc`).
+    pub node: NodeId,
+    #[serde(default)]
+    pub name: String,
+    /// Session slot row (0-based) for a Session clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<u32>,
+    /// Where an Arrangement clip starts, in beats from the start of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_beats: Option<f64>,
+    /// Length in beats. A Session clip loops over it; notes past it are not played.
+    pub length_beats: f64,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+}
+
+/// One note in a clip. Times are in beats from the start of the clip.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub start: f64,
+    pub length: f64,
+    /// MIDI note number: 60 is middle C, 69 is A 440 Hz.
+    pub pitch: u8,
+    /// 0..1.
+    #[serde(default = "full_velocity")]
+    pub velocity: f64,
+}
+
+fn full_velocity() -> f64 {
+    1.0
+}
+
+/// Frequency in Hz of a MIDI note number, in equal temperament with A4 = 440 Hz.
+pub fn note_hz(pitch: f64) -> f64 {
+    440.0 * 2f64.powf((pitch - 69.0) / 12.0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub from: NodeId,
@@ -66,6 +114,7 @@ impl Default for Project {
             length_s: 8.0,
             nodes,
             connections: Vec::new(),
+            clips: BTreeMap::new(),
             ui: default_ui(),
         }
     }

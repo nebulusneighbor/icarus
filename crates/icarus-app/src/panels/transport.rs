@@ -1,6 +1,6 @@
 //! Transport bar: play/stop, position, tempo, loop, undo/redo, who's here, and edit mode.
 
-use crate::app::{Studio, chip};
+use crate::app::{Studio, View, chip};
 use crate::theme::client_color;
 use eframe::egui::{self, Align, Button, Layout, RichText, Ui, vec2};
 use serde_json::json;
@@ -73,6 +73,40 @@ pub fn show(ui: &mut Ui, s: &mut Studio) {
                     {
                         s.action("ui.edit");
                     }
+                    ui.separator();
+
+                    // View selectors, at the top right as in Live.
+                    let selector =
+                        |ui: &mut Ui, s: &mut Studio, text: &str, on: bool, tip: &str, action: &str| {
+                            let b = Button::new(RichText::new(text).color(if on { p.bg } else { p.text }))
+                                .fill(if on { p.accent2 } else { p.panel2 });
+                            if ui.add(b).on_hover_text(tip).clicked() {
+                                s.action(action);
+                            }
+                        };
+                    let detail = s.hidden.iter().all(|a| Some(a) != s.area_of_type("devices").as_ref());
+                    let browser = s.hidden.iter().all(|a| Some(a) != s.area_of_type("browser").as_ref());
+                    selector(
+                        ui,
+                        s,
+                        "Detail",
+                        detail,
+                        "Show or hide the detail view (Ctrl+Alt+L)",
+                        "view.detail",
+                    );
+                    selector(
+                        ui,
+                        s,
+                        "Browser",
+                        browser,
+                        "Show or hide the browser (Ctrl+Alt+B)",
+                        "view.browser",
+                    );
+                    ui.separator();
+                    let arr = s.view == View::Arrangement;
+                    selector(ui, s, "Arrangement", arr, "Arrangement view (Tab)", "view.arrangement");
+                    selector(ui, s, "Session", !arr, "Session view (Tab)", "view.session");
+                    ui.separator();
                     ui.label(RichText::new(&s.link.name).color(p.muted))
                         .on_hover_text("This app's name in history and presence");
 

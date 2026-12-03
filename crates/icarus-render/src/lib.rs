@@ -266,6 +266,67 @@ mod tests {
         }
     }
 
+    /// An arrangement clip with one note on beat 1 (0.5 s at 120 BPM) for half a beat.
+    fn sequenced() -> Project {
+        let mut p = chain();
+        p.clips.insert(
+            "c".into(),
+            icarus_model::Clip {
+                node: "osc".into(),
+                name: "riff".into(),
+                scene: None,
+                start_beats: Some(0.0),
+                length_beats: 4.0,
+                notes: vec![icarus_model::Note {
+                    start: 1.0,
+                    length: 0.5,
+                    pitch: 69,
+                    velocity: 1.0,
+                }],
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn arrangement_clips_gate_and_pitch_their_instrument() {
+        let p = sequenced();
+        let r = render(
+            &p,
+            &RenderSpec {
+                start_s: 0.0,
+                end_s: 1.0,
+                block_size: 128,
+                taps: vec!["osc".into()],
+            },
+        )
+        .unwrap();
+        let osc = &r.taps["osc"].l;
+        let peak = |a: f64, b: f64| {
+            osc[(a * 48_000.0) as usize..(b * 48_000.0) as usize]
+                .iter()
+                .fold(0f32, |m, x| m.max(x.abs()))
+        };
+        assert!(peak(0.0, 0.45) < 1e-4, "silent before the note");
+        assert!(peak(0.55, 0.7) > 0.3, "sounds during the note");
+        assert!(peak(0.8, 1.0) < 1e-4, "silent after it");
+        // 440 Hz over 0.1 s crosses zero upwards about 44 times.
+        let s = &osc[(0.55 * 48_000.0) as usize..(0.65 * 48_000.0) as usize];
+        let ups = s.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((42..=46).contains(&ups), "plays A440 ({ups} cycles)");
+        let other = render(
+            &p,
+            &RenderSpec {
+                start_s: 0.0,
+                end_s: 1.0,
+                block_size: 1000,
+                taps: vec!["osc".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(r.master, other.master, "notes don't depend on block size");
+    }
+
     #[test]
     fn renders_are_bit_identical() {
         let p = chain();

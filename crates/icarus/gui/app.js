@@ -14,9 +14,26 @@ import automation from "./panels/automation.js";
 import inspector from "./panels/inspector.js";
 import log from "./panels/log.js";
 import controls from "./panels/controls.js";
+import clips from "./panels/clips.js";
+import { addTrack, deleteTrack, tracks } from "./tracks.js";
 
 /// Built-in panel types. A component in /ui/components with the same name replaces one.
-export const BUILTINS = { transport, browser, mixer, devices, graph, automation, inspector, log, controls };
+/// `session`, `arrangement` and `clip` are the native app's Live-style views; until this GUI has
+/// its own versions, they show the mixer, the automation lane and a clip list.
+export const BUILTINS = {
+  transport,
+  browser,
+  mixer,
+  devices,
+  graph,
+  automation,
+  inspector,
+  log,
+  controls,
+  clip: clips,
+  session: mixer,
+  arrangement: automation,
+};
 
 const store = {
   get(k, fallback) {
@@ -56,7 +73,53 @@ const ctx = {
   },
   render: () => scheduleRender(),
   actions: {},
+  /// Live's two main views. Panels with `view` set show only in that view. Per window.
+  view: null,
+  /// Areas folded away (Ctrl+Alt+B browser, Ctrl+Alt+L detail).
+  hidden: new Set(),
 };
+
+const areaOf = (type) => Object.values(client.state.project.ui.panels ?? {}).find((p) => p.type === type)?.area;
+const visible = (panel) => !panel.view || panel.view === ctx.view;
+
+function setView(view) {
+  ctx.view = view;
+  store.set("icarus.view", view);
+  for (const [id, panel] of Object.entries(client.state.project.ui.panels ?? {})) {
+    if (panel.view === view) store.set(`icarus.tab.${panel.area}`, id);
+  }
+  scheduleRender();
+}
+
+function toggleArea(type) {
+  const area = areaOf(type);
+  if (!area) return;
+  if (!ctx.hidden.delete(area)) ctx.hidden.add(area);
+  scheduleRender();
+}
+
+/// Same rule as the native app's layout::collapse: a column or row folds when every cell in it
+/// is hidden or belongs to an area that also spans another column or row.
+function collapse(layout) {
+  const grid = layout.areas ?? [["main"]];
+  if (!ctx.hidden.size) return layout;
+  const span = (name, byCol) => {
+    const seen = new Set();
+    grid.forEach((line, r) => line.forEach((n, c) => n === name && seen.add(byCol ? c : r)));
+    return seen.size;
+  };
+  const foldable = (cells, byCol) =>
+    cells.some((n) => ctx.hidden.has(n)) && cells.every((n) => ctx.hidden.has(n) || n === "." || span(n, byCol) > 1);
+  const fold = (spec, count, folded) => {
+    const sizes = (spec ?? "1fr").split(/\s+/).filter(Boolean);
+    while (sizes.length < count) sizes.push("1fr");
+    return sizes.map((sz, i) => (folded[i] ? "0px" : sz)).join(" ");
+  };
+  const cols = Math.max(...grid.map((l) => l.length));
+  const colFold = [...Array(cols).keys()].map((c) => foldable(grid.map((l) => l[c]).filter(Boolean), true));
+  const rowFold = grid.map((l) => foldable(l, false));
+  return { ...layout, columns: fold(layout.columns, cols, colFold), rows: fold(layout.rows, grid.length, rowFold) };
+}
 
 ctx.actions = {
   "transport.toggle": () => client.set("/transport/playing", !client.state.transport.playing).catch((e) => toast(e.message)),
@@ -70,9 +133,49 @@ ctx.actions = {
   "ui.newComponent": newComponent,
   "selection.delete": () => {
     const id = ctx.selection.node;
+    const t = ctx.selection.track;
     if (id && id !== "master") client.tx([{ op: "remove_node", id }], `remove ${id}`).catch((e) => toast(e.message));
+    else if (t != null && tracks(client)[t]) deleteTrack(client, t).then(() => ctx.select({ track: t > 0 ? t - 1 : null }), (e) => toast(e.message));
+  },
+  "view.toggle": () => setView(ctx.view === "session" ? "arrangement" : "session"),
+  "view.session": () => setView("session"),
+  "view.arrangement": () => setView("arrangement"),
+  "view.browser": () => toggleArea("browser"),
+  "view.detail": () => toggleArea("devices"),
+  "view.inspector": () => toggleArea("inspector"),
+  "view.detail.switch": () => {
+    const area = areaOf("devices");
+    if (!area) return;
+    ctx.hidden.delete(area);
+    const ids = Object.entries(client.state.project.ui.panels ?? {})
+      .filter(([, p]) => p.area === area && visible(p))
+      .sort((a, b) => (a[1].order ?? 0) - (b[1].order ?? 0))
+      .map(([id]) => id);
+    const at = ids.indexOf(store.get(`icarus.tab.${area}`, ids[0]));
+    if (ids.length) store.set(`icarus.tab.${area}`, ids[(at + 1) % ids.length]);
+    scheduleRender();
+  },
+  "track.add": () => addTrack(client, null).catch((e) => toast(e.message)),
+  "track.add.synth": () => addTrack(client, "osc").catch((e) => toast(e.message)),
+  "track.prev": () => {
+    const n = tracks(client).length;
+    if (n) ctx.select({ track: Math.max(0, (ctx.selection.track ?? 1) - 1) });
+  },
+  "track.next": () => {
+    const n = tracks(client).length;
+    if (n) ctx.select({ track: Math.min(n - 1, (ctx.selection.track ?? -1) + 1) });
+  },
+  "project.save": () => {
+    const path = prompt("Save project to", store.get("icarus.project", "song.icarus.json"));
+    if (path) client.request({ type: "save", path }).then(() => (store.set("icarus.project", path), toast(`Saved ${path}`)), (e) => toast(e.message));
+  },
+  "project.open": () => {
+    const path = prompt("Load project from", store.get("icarus.project", "song.icarus.json"));
+    if (path) client.request({ type: "load", path }).then(() => store.set("icarus.project", path), (e) => toast(e.message));
   },
 };
+ctx.actions["project.save_as"] = ctx.actions["project.save"];
+ctx.setView = setView;
 
 let mounted = [];
 let renderQueued = false;
@@ -94,7 +197,8 @@ function render() {
   for (const [k, v] of Object.entries(ui.theme ?? {})) document.documentElement.style.setProperty(k, v);
   document.body.classList.toggle("editing", ctx.editing);
 
-  const layout = ui.layout ?? {};
+  ctx.view ??= store.get("icarus.view", ui.view ?? "session");
+  const layout = collapse(ui.layout ?? {});
   const areas = layout.areas ?? [["main"]];
   const app = document.getElementById("app");
   app.replaceChildren();
@@ -105,13 +209,14 @@ function render() {
   });
 
   const byArea = {};
-  for (const [id, panel] of Object.entries(ui.panels ?? {})) (byArea[panel.area] ??= []).push([id, panel]);
+  for (const [id, panel] of Object.entries(ui.panels ?? {})) if (visible(panel)) (byArea[panel.area] ??= []).push([id, panel]);
   const areaNames = [...new Set(areas.flat())];
   for (const area of areaNames) {
+    if (ctx.hidden.has(area)) continue;
     const panels = (byArea[area] ?? []).sort((a, b) => (a[1].order ?? 0) - (b[1].order ?? 0));
     app.append(renderArea(area, panels));
   }
-  const orphans = Object.entries(ui.panels ?? {}).filter(([, p]) => !areaNames.includes(p.area));
+  const orphans = Object.entries(ui.panels ?? {}).filter(([, p]) => visible(p) && !areaNames.includes(p.area));
   if (orphans.length) toast(`panels in unknown areas: ${orphans.map(([id]) => id).join(", ")}`);
 }
 

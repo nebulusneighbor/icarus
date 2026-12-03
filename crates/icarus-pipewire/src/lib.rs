@@ -5,11 +5,12 @@
 //! are compiled on the control thread and swapped in whole.
 
 use anyhow::{Context, anyhow};
-use icarus_engine::{EngineHandle, Graph, RealtimeEngine, realtime_pair};
+use icarus_engine::{EngineHandle, Graph, Launch, RealtimeEngine, realtime_pair};
 use icarus_model::Project;
 use icarus_session::EngineSink;
 use pipewire as pw;
 use pw::{properties::properties, spa};
+use std::collections::BTreeMap;
 
 const CHANNELS: usize = 2;
 const STRIDE: usize = CHANNELS * std::mem::size_of::<f32>();
@@ -18,6 +19,8 @@ const MAX_FRAMES: usize = 8192;
 
 pub struct LiveOutput {
     handle: EngineHandle,
+    /// Session launch states, carried into every recompiled graph.
+    launches: BTreeMap<String, Launch>,
 }
 
 impl LiveOutput {
@@ -33,7 +36,10 @@ impl LiveOutput {
                 }
             })?;
         ready_rx.recv().context("PipeWire thread exited")??;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            launches: BTreeMap::new(),
+        })
     }
 }
 
@@ -50,9 +56,29 @@ impl EngineSink for LiveOutput {
         Some(self.handle.position())
     }
 
+    fn clock(&self) -> Option<u64> {
+        Some(self.handle.clock())
+    }
+
+    fn launch(&mut self, node: &str, launch: Launch) {
+        if launch.is_idle() {
+            self.launches.remove(node);
+        } else {
+            self.launches.insert(node.to_string(), launch);
+        }
+        self.handle.launch(node, launch);
+    }
+
     fn project_changed(&mut self, project: &Project) {
         match Graph::compile(project) {
-            Ok(graph) => {
+            Ok(mut graph) => {
+                // Launch states are on the transport clock, so re-applying them to a fresh
+                // graph lands every clip exactly where it was.
+                for (node, launch) in &self.launches {
+                    if let Some(i) = graph.node_index(node) {
+                        graph.launch(i, *launch);
+                    }
+                }
                 self.handle.swap(graph);
             }
             Err(e) => eprintln!("icarus: live engine kept the previous graph: {e}"),

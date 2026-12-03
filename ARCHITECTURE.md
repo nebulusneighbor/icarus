@@ -71,7 +71,14 @@ A feed is subscribed to path prefixes (`/` for everything). A change matches a p
 
 `probe` clones the project once per combination of swept values, removes automation on the swept parameters in each fork, renders the forks in parallel, and measures a chosen node (any tap, not only the master). It returns every row, plus a sensitivity table: the least-squares change in each feature across each parameter's normalized range, strongest first. Because the engine is deterministic, a probe row equals a direct render of the same settings, and a test checks this.
 
+## Clips
+
+Clips are project data (`Project.clips`), so they are commands, undoable and attributed like everything else. The engine compiles each instrument node's clips into a note stream (`icarus-engine/src/seq.rs`): Arrangement notes are a pure function of the absolute sample position, like automation, so renders stay deterministic and include them. Session launches are live state, like the transport: the session keeps a `Launch` per node on the transport clock (samples since play started, which never loops), quantized to the next bar, and sends it to the audio thread without recompiling. The live output re-applies launch states to every recompiled graph, so a structural edit doesn't lose its place. Offline renders ignore Session launches.
+
 ## Known limits (prototype)
+
+- Instruments are monophonic: in overlapping notes, the latest one wins.
+- Session clips are heard live but not rendered offline; put a part in the Arrangement to render or probe it.
 
 - Structural edits recompile the graph and reset DSP state, so you may hear a click.
 - The session is behind one mutex, so a long probe blocks other clients until it finishes.

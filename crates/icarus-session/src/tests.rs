@@ -340,7 +340,7 @@ fn ui_document_is_paths_with_events_and_no_op_writes_are_not_steps() {
     s.handle(
         "agent",
         Request::Set {
-            path: "/ui/panels/mixer/area".into(),
+            path: "/ui/panels/session/area".into(),
             value: json!("bottom"),
         },
     )
@@ -349,7 +349,7 @@ fn ui_document_is_paths_with_events_and_no_op_writes_are_not_steps() {
         s.handle(
             "x",
             Request::Get {
-                path: "/ui/panels/mixer/area".into()
+                path: "/ui/panels/session/area".into()
             }
         )
         .unwrap(),
@@ -359,7 +359,7 @@ fn ui_document_is_paths_with_events_and_no_op_writes_are_not_steps() {
     assert_eq!(
         events[0].changes,
         vec![Change {
-            path: "/ui/panels/mixer/area".into(),
+            path: "/ui/panels/session/area".into(),
             value: json!("bottom"),
             normalized: None
         }]
@@ -504,4 +504,103 @@ fn moves_accept_normalized_positions() {
             .is_err()
     );
     assert_eq!(s.project().nodes["filt"].params["cutoff"], 20_000.0);
+}
+
+fn clip(node: &str, scene: Option<u32>, start: Option<f64>) -> Value {
+    let mut c = json!({"node": node, "name": "c", "length_beats": 4.0,
+        "notes": [{"start": 0.0, "length": 1.0, "pitch": 60}]});
+    if let Some(s) = scene {
+        c["scene"] = json!(s);
+    }
+    if let Some(b) = start {
+        c["start_beats"] = json!(b);
+    }
+    c
+}
+
+#[test]
+fn clips_are_paths_validated_and_undoable() {
+    let mut s = session_with_chain();
+    let set = |s: &mut Session, path: &str, v: Value| {
+        s.handle("agent", req(json!({"type": "set", "path": path, "value": v})))
+    };
+    set(&mut s, "/clips/a", clip("osc", Some(0), None)).unwrap();
+    assert_eq!(
+        s.handle("x", req(json!({"type": "get", "path": "/clips/a/notes"})))
+            .unwrap()[0]["velocity"],
+        json!(1.0)
+    );
+    assert!(
+        set(&mut s, "/clips/b", clip("filt", Some(0), None)).is_err(),
+        "a filter doesn't take notes"
+    );
+    assert!(
+        set(&mut s, "/clips/b", clip("osc", Some(0), None)).is_err(),
+        "slot already full"
+    );
+    assert!(
+        set(&mut s, "/clips/b", clip("osc", Some(1), Some(0.0))).is_err(),
+        "one place only"
+    );
+    set(&mut s, "/clips/b", clip("osc", None, Some(8.0))).unwrap();
+    set(&mut s, "/clips/b/start_beats", json!(4.0)).unwrap();
+    assert_eq!(s.project().clips["b"].start_beats, Some(4.0));
+    s.handle("x", Request::Undo).unwrap();
+    assert_eq!(s.project().clips["b"].start_beats, Some(8.0));
+    // Removing the instrument removes its clips.
+    s.handle(
+        "agent",
+        req(json!({"type": "set", "path": "/nodes/osc", "value": null})),
+    )
+    .unwrap();
+    assert!(s.project().clips.is_empty());
+}
+
+#[test]
+fn launching_a_clip_starts_the_transport_and_stopping_clears_it() {
+    let mut s = session_with_chain();
+    let (feed, rx) = s.open_feed();
+    s.handle_with_feed(
+        "gui",
+        Some(feed),
+        req(json!({"type": "subscribe", "paths": ["/launched", "/transport"]})),
+    )
+    .unwrap();
+    s.handle(
+        "agent",
+        req(json!({"type": "set", "path": "/clips/a", "value": clip("osc", Some(2), None)})),
+    )
+    .unwrap();
+    assert!(
+        s.handle("gui", req(json!({"type": "set", "path": "/launched/osc", "value": 0})))
+            .is_err(),
+        "empty slot"
+    );
+    s.handle("gui", req(json!({"type": "set", "path": "/launched/osc", "value": 2})))
+        .unwrap();
+    assert_eq!(
+        s.handle("x", req(json!({"type": "get", "path": "/transport/playing"})))
+            .unwrap(),
+        json!(true)
+    );
+    assert_eq!(
+        s.handle("x", req(json!({"type": "get", "path": "/launched/osc"})))
+            .unwrap()["playing"],
+        json!(2)
+    );
+    let events: Vec<Event> = rx.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.changes.iter().any(|c| c.path == "/launched/osc"))
+    );
+    s.handle(
+        "gui",
+        req(json!({"type": "set", "path": "/transport/playing", "value": false})),
+    )
+    .unwrap();
+    assert_eq!(
+        s.handle("x", req(json!({"type": "get", "path": "/launched"}))).unwrap(),
+        json!({})
+    );
 }

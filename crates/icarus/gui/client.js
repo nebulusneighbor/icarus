@@ -139,6 +139,17 @@ export class Client {
           if (seg[2] === "automation") structural = true;
           break;
         }
+        case "clips": {
+          // Leaves are /clips/<id>/<field>; a clip whose node goes away has been removed.
+          const clips = (project.clips ??= {});
+          if (seg[2] === "node" && c.value === null) delete clips[seg[1]];
+          else if (c.value === null) delete clips[seg[1]]?.[seg[2]];
+          else (clips[seg[1]] ??= {})[seg[2]] = c.value;
+          structural = true;
+          break;
+        }
+        case "launched":
+          break;
         case "ui":
           setPointer(project.ui, seg.slice(1), c.value);
           structural = true;

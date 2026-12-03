@@ -15,6 +15,13 @@
 //! /devices, /devices/<kind>                 device catalogue
 //! /ui/...                                   the GUI document: layout, panels, tracks, theme, keys,
 //!                                           components. Any depth is readable and settable.
+//! /clips                                    clip ids
+//! /clips/<id>                               {node, name, scene | start_beats, length_beats,
+//!                                           notes: [{start, length, pitch, velocity}]}; set an
+//!                                           object to create or replace, null to remove
+//! /clips/<id>/<field>                       any field, settable
+//! /launched, /launched/<node>               Session clips playing or queued (served by the
+//!                                           session). Set a scene number to launch, null to stop
 //! /touches                                  who holds which control (served by the session)
 //! /transport/{playing,live,position_s}      playback state (served by the session)
 //! ```
@@ -80,9 +87,11 @@ pub fn get(project: &Project, path: &str) -> Result<Value> {
             "nodes",
             "connections",
             "devices",
+            "clips",
             "ui",
             "touches",
-            "transport"
+            "transport",
+            "launched"
         ]),
         ["ui", rest @ ..] => {
             let pointer: String = rest.iter().map(|s| format!("/{s}")).collect();
@@ -127,6 +136,12 @@ pub fn get(project: &Project, path: &str) -> Result<Value> {
             json!(node(project, id)?.automation.get(*param).cloned().unwrap_or_default())
         }
         ["connections"] => json!(project.connections),
+        ["clips"] => json!(project.clips.keys().collect::<Vec<_>>()),
+        ["clips", id] => json!(clip(project, id)?),
+        ["clips", id, field] => json!(clip(project, id)?)
+            .get(*field)
+            .cloned()
+            .ok_or_else(|| SessionError::Invalid(format!("no path `{path}`")))?,
         ["devices"] => json!(devices::DEVICES),
         ["devices", kind] => {
             json!(devices::info(kind).ok_or_else(|| SessionError::Invalid(format!("no device `{kind}`")))?)
@@ -143,9 +158,11 @@ pub fn list(project: &Project, path: &str) -> Result<Value> {
             "nodes".into(),
             "connections".into(),
             "devices".into(),
+            "clips".into(),
             "ui".into(),
             "touches".into(),
             "transport".into(),
+            "launched".into(),
         ],
         ["ui", rest @ ..] => {
             let pointer: String = rest.iter().map(|s| format!("/{s}")).collect();
@@ -174,6 +191,11 @@ pub fn list(project: &Project, path: &str) -> Result<Value> {
             vec!["normalized".into(), "spec".into()]
         }
         ["devices"] => devices::DEVICES.iter().map(|d| d.kind.to_string()).collect(),
+        ["clips"] => project.clips.keys().cloned().collect(),
+        ["clips", id] => match json!(clip(project, id)?) {
+            Value::Object(fields) => fields.keys().cloned().collect(),
+            _ => Vec::new(),
+        },
         _ => return invalid(format!("`{path}` has no children")),
     };
     let base = format!("/{}", seg.join("/"));
@@ -241,6 +263,22 @@ pub fn set_commands(project: &Project, path: &str, value: Value) -> Result<Vec<C
             param: param.to_string(),
             points: serde_json::from_value::<Vec<AutoPoint>>(value)?,
         }],
+        ["clips", id] if value.is_null() => vec![Command::SetClip {
+            id: id.to_string(),
+            clip: None,
+        }],
+        ["clips", id] => vec![Command::SetClip {
+            id: id.to_string(),
+            clip: Some(serde_json::from_value(value)?),
+        }],
+        ["clips", id, field] => {
+            let mut c = json!(clip(project, id)?);
+            c[*field] = value;
+            vec![Command::SetClip {
+                id: id.to_string(),
+                clip: Some(serde_json::from_value(c)?),
+            }]
+        }
         ["ui", rest @ ..] => vec![Command::SetUi {
             path: rest.iter().map(|s| format!("/{s}")).collect(),
             value,
@@ -260,6 +298,13 @@ pub fn set_commands(project: &Project, path: &str, value: Value) -> Result<Vec<C
         }
         _ => return invalid(format!("`{path}` is not settable")),
     })
+}
+
+fn clip<'a>(project: &'a Project, id: &str) -> Result<&'a icarus_model::Clip> {
+    project
+        .clips
+        .get(id)
+        .ok_or_else(|| SessionError::Invalid(format!("no clip `{id}`")))
 }
 
 fn node<'a>(project: &'a Project, id: &str) -> Result<&'a icarus_model::Node> {

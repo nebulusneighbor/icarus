@@ -7,6 +7,7 @@
 //! access depends on which GUI is open.
 
 mod app;
+mod clips;
 mod fonts;
 mod layout;
 mod link;

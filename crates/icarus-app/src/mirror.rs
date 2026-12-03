@@ -60,6 +60,18 @@ pub struct DeviceInfo {
     pub kind: String,
     pub description: String,
     pub params: Vec<Spec>,
+    /// Clips can play it.
+    #[serde(default)]
+    pub notes: bool,
+}
+
+/// What a node's Session slots are doing, as /launched/<node> reports it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct LaunchState {
+    pub playing: Option<u32>,
+    pub next: Option<u32>,
+    #[serde(default)]
+    pub stopping: bool,
 }
 
 /// A track as stored in /ui/tracks: a reading of the graph, not an engine object.
@@ -96,6 +108,8 @@ pub struct Mirror {
     /// `"node/param"` to the client holding it.
     pub touches: BTreeMap<String, String>,
     pub transport: Transport,
+    /// Session clips playing or queued, by instrument node.
+    pub launched: BTreeMap<String, LaunchState>,
     pub log: VecDeque<LogEntry>,
 }
 
@@ -117,6 +131,7 @@ impl Mirror {
         let devices: Vec<DeviceInfo> = decode(link.request(Request::ListDevices)?)?;
         let touches = decode(link.get("/touches")?)?;
         let transport = decode(link.get("/transport")?)?;
+        let launched = decode(link.get("/launched")?).unwrap_or_default();
         link.request(Request::Subscribe {
             paths: vec!["/".into()],
         })?;
@@ -125,6 +140,7 @@ impl Mirror {
             devices: devices.into_iter().map(|d| (d.kind.clone(), d)).collect(),
             touches,
             transport,
+            launched,
             log: VecDeque::new(),
         })
     }
@@ -139,6 +155,12 @@ impl Mirror {
     pub fn refresh_transport(&mut self, link: &mut Link) {
         if let Ok(t) = link.get("/transport").and_then(decode) {
             self.transport = t;
+        }
+        // Queued launches start on the bar, without an event, so poll them too.
+        if !self.launched.is_empty()
+            && let Ok(l) = link.get("/launched").and_then(decode)
+        {
+            self.launched = l;
         }
     }
 
@@ -170,6 +192,29 @@ impl Mirror {
 
     pub fn held_by(&self, node: &str, param: &str) -> Option<&str> {
         self.touches.get(&format!("{node}/{param}")).map(String::as_str)
+    }
+
+    /// The node a track's clips play: its first device that takes notes.
+    pub fn instrument(&self, track: &Track) -> Option<String> {
+        track
+            .devices
+            .iter()
+            .find(|d| {
+                self.project
+                    .nodes
+                    .get(*d)
+                    .and_then(|n| self.devices.get(&n.kind))
+                    .is_some_and(|i| i.notes)
+            })
+            .cloned()
+    }
+
+    /// The Session clip in `node`'s slot `scene`.
+    pub fn slot(&self, node: &str, scene: u32) -> Option<(&String, &icarus_model::Clip)> {
+        self.project
+            .clips
+            .iter()
+            .find(|(_, c)| c.node == node && c.scene == Some(scene))
     }
 
     pub fn tracks(&self) -> Vec<Track> {
@@ -204,6 +249,14 @@ impl Mirror {
                     };
                 }
                 ["transport", "playing"] => self.transport.playing = value.as_bool().unwrap_or(false),
+                ["launched", node] => match serde_json::from_value::<LaunchState>(value.clone()) {
+                    Ok(l) if l != LaunchState::default() => {
+                        self.launched.insert(node.to_string(), l);
+                    }
+                    _ => {
+                        self.launched.remove(*node);
+                    }
+                },
                 _ => applied.structural = true,
             }
             applied.paths.push(path.clone());

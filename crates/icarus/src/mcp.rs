@@ -201,7 +201,9 @@ pub fn run(mut backend: Backend) -> anyhow::Result<()> {
                     "instructions": "Icarus is a DAW. Everything is a path: start with list('/'). Probe before changing \
                         sound, render to verify after. Every change is undoable and attributed to you. The GUI is \
                         data at /ui (layout, panels, tracks, theme, keys, and custom panel code under /ui/components): \
-                        change it the same way. Start playback with set /transport/playing true."
+                        change it the same way. Start playback with set /transport/playing true. Clips of notes live at \
+                        /clips/<id> ({node, scene or start_beats, length_beats, notes: [{start, length, pitch, velocity}]}); \
+                        launch a Session clip with set /launched/<node> <scene>, stop it with null."
                 }))
             }
             "ping" => Ok(json!({})),

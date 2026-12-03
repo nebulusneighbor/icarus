@@ -90,6 +90,55 @@ pub fn areas(layout: &Value, rect: Rect) -> Vec<(String, Rect)> {
     out
 }
 
+/// A copy of `layout` with the named areas folded away, the way Live hides its browser or detail
+/// view. A column (or row) collapses when every cell in it is hidden or belongs to an area that
+/// also spans another column (or row), so neighbours grow into the freed space.
+pub fn collapse(layout: &Value, hidden: &[String]) -> Value {
+    if hidden.is_empty() {
+        return layout.clone();
+    }
+    let grid: Vec<Vec<String>> = serde_json::from_value(layout["areas"].clone()).unwrap_or_default();
+    if grid.is_empty() {
+        return layout.clone();
+    }
+    let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    let span = |name: &str, by_col: bool| -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        for (r, line) in grid.iter().enumerate() {
+            for (c, n) in line.iter().enumerate() {
+                if n == name {
+                    seen.insert(if by_col { c } else { r });
+                }
+            }
+        }
+        seen.len()
+    };
+    let foldable = |cells: Vec<&String>, by_col: bool| {
+        cells.iter().any(|n| hidden.contains(n))
+            && cells
+                .iter()
+                .all(|n| hidden.contains(n) || *n == "." || span(n, by_col) > 1)
+    };
+    let fold = |spec: &str, count: usize, folded: Vec<bool>| -> String {
+        let mut sizes: Vec<String> = spec.split_whitespace().map(str::to_string).collect();
+        sizes.resize(count.max(sizes.len()), "1fr".into());
+        sizes
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| if folded.get(i) == Some(&true) { "0px".into() } else { s })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let col_fold: Vec<bool> = (0..cols)
+        .map(|c| foldable(grid.iter().filter_map(|l| l.get(c)).collect(), true))
+        .collect();
+    let row_fold: Vec<bool> = grid.iter().map(|l| foldable(l.iter().collect(), false)).collect();
+    let mut out = layout.clone();
+    out["columns"] = fold(layout["columns"].as_str().unwrap_or("1fr"), cols, col_fold).into();
+    out["rows"] = fold(layout["rows"].as_str().unwrap_or("1fr"), grid.len(), row_fold).into();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +161,21 @@ mod tests {
         assert_eq!(get("main").width(), 700.0);
         assert_eq!(get("right").left(), 902.0);
         assert_eq!(get("main").height(), 500.0);
+    }
+
+    #[test]
+    fn hiding_an_area_folds_its_column_or_row() {
+        let layout = json!({
+            "columns": "200px 1fr 300px",
+            "rows": "46px 1fr 250px",
+            "areas": [["top", "top", "top"], ["left", "main", "right"], ["left", "bottom", "right"]]
+        });
+        let browser = collapse(&layout, &["left".into()]);
+        assert_eq!(browser["columns"], "0px 1fr 300px");
+        assert_eq!(browser["rows"], "46px 1fr 250px");
+        let detail = collapse(&layout, &["bottom".into()]);
+        assert_eq!(detail["rows"], "46px 1fr 0px");
+        assert_eq!(detail["columns"], "200px 1fr 300px");
+        assert_eq!(collapse(&layout, &[]), layout);
     }
 }

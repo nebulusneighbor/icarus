@@ -11,7 +11,7 @@ pub static PARAMS: &[ParamSpec] = &[
         default: 110.0,
         curve: Curve::Log,
         tag: "osc.pitch",
-        description: "Pitch of the oscillator.",
+        description: "Pitch of the oscillator. While clips play it, the notes set the pitch instead.",
     },
     ParamSpec {
         id: "shape",
@@ -59,9 +59,12 @@ impl Processor for Osc {
     fn process(&mut self, ctx: &Ctx, b: Block<'_>) {
         let sr = f64::from(ctx.sample_rate);
         for i in 0..b.frames {
-            let freq = f64::from(b.params[0][i]);
+            let (freq, gate) = match &b.notes {
+                Some(n) => (f64::from(n.pitch_hz[i]), f64::from(n.gate[i])),
+                None => (f64::from(b.params[0][i]), 1.0),
+            };
             let shape = f64::from(b.params[1][i]);
-            let level = f64::from(b.params[2][i]);
+            let level = f64::from(b.params[2][i]) * gate;
             let dt = (freq / sr).min(0.5);
             let sine = (self.phase * std::f64::consts::TAU).sin();
             let saw = 2.0 * self.phase - 1.0 - poly_blep(self.phase, dt);

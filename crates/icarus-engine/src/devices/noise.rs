@@ -35,7 +35,7 @@ impl Noise {
 impl Processor for Noise {
     fn process(&mut self, _ctx: &Ctx, b: Block<'_>) {
         for i in 0..b.frames {
-            let level = b.params[0][i];
+            let level = b.params[0][i] * b.notes.map_or(1.0, |n| n.gate[i]);
             b.out_l[i] = self.next() * level;
             b.out_r[i] = self.next() * level;
         }

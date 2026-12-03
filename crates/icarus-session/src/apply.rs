@@ -1,5 +1,5 @@
 use icarus_engine::devices;
-use icarus_model::{Command, Connection, Node, OUTPUT_NODE, Project};
+use icarus_model::{Clip, Command, Connection, Node, OUTPUT_NODE, Project};
 
 /// Applies one command to `project`. Routing cycles are caught later, when the whole
 /// transaction is compiled.
@@ -30,6 +30,8 @@ pub fn apply_command(project: &mut Project, cmd: &Command) -> Result<(), String>
             }
             project.nodes.remove(id).ok_or_else(|| format!("no node `{id}`"))?;
             project.connections.retain(|c| &c.from != id && &c.to != id);
+            // Clips belong to the instrument they play.
+            project.clips.retain(|_, c| &c.node != id);
         }
         Command::Connect { from, to } => {
             for id in [from, to] {
@@ -100,6 +102,13 @@ pub fn apply_command(project: &mut Project, cmd: &Command) -> Result<(), String>
             project.tempo_bpm = *bpm;
         }
         Command::SetSeed { seed } => project.seed = *seed,
+        Command::SetClip { id, clip: None } => {
+            project.clips.remove(id).ok_or_else(|| format!("no clip `{id}`"))?;
+        }
+        Command::SetClip { id, clip: Some(clip) } => {
+            let clip = check_clip(project, id, clip)?;
+            project.clips.insert(id.clone(), clip);
+        }
         Command::SetUi { path, value } => set_pointer(&mut project.ui, path, value.clone())?,
     }
     Ok(())
@@ -151,6 +160,56 @@ pub fn set_pointer(root: &mut serde_json::Value, path: &str, value: serde_json::
         _ => return Err(format!("cannot set `{last}`: parent is not an object or array")),
     }
     Ok(())
+}
+
+/// Validates a clip and returns it tidied: notes sorted, velocities clamped.
+fn check_clip(project: &Project, id: &str, clip: &Clip) -> Result<Clip, String> {
+    if id.is_empty() || id.contains('/') {
+        return Err(format!("invalid clip id `{id}`"));
+    }
+    let node = project
+        .nodes
+        .get(&clip.node)
+        .ok_or_else(|| format!("no node `{}`", clip.node))?;
+    if !devices::info(&node.kind).is_some_and(|d| d.notes) {
+        return Err(format!(
+            "`{}` ({}) doesn't take notes; clips play instruments such as osc",
+            clip.node, node.kind
+        ));
+    }
+    match (clip.scene, clip.start_beats) {
+        (Some(scene), None) => {
+            if scene >= 1024 {
+                return Err("scene must be below 1024".into());
+            }
+            if let Some((other, _)) = project
+                .clips
+                .iter()
+                .find(|(other, c)| *other != id && c.node == clip.node && c.scene == Some(scene))
+            {
+                return Err(format!("slot {scene} of `{}` already holds clip `{other}`", clip.node));
+            }
+        }
+        (None, Some(start)) if (0.0..=100_000.0).contains(&start) => {}
+        (None, Some(_)) => return Err("start_beats must be between 0 and 100000".into()),
+        _ => return Err("a clip needs exactly one of `scene` (Session) or `start_beats` (Arrangement)".into()),
+    }
+    if !(clip.length_beats > 0.0 && clip.length_beats <= 4096.0) {
+        return Err("length_beats must be between 0 and 4096".into());
+    }
+    let mut out = clip.clone();
+    for n in &mut out.notes {
+        if !(n.start >= 0.0 && n.length > 0.0 && n.start.is_finite() && n.length.is_finite()) {
+            return Err("every note needs start >= 0 and length > 0".into());
+        }
+        if n.pitch > 127 {
+            return Err("pitch must be a MIDI note number, 0..127".into());
+        }
+        n.velocity = n.velocity.clamp(0.0, 1.0);
+    }
+    out.notes
+        .sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    Ok(out)
 }
 
 fn spec_for(project: &Project, node: &str, param: &str) -> Result<&'static icarus_engine::ParamSpec, String> {

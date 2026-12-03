@@ -169,6 +169,20 @@ fn flatten(project: &Project) -> BTreeMap<String, Change> {
         }
     }
     leaves.extend(params.into_iter().map(|c| (c.path.clone(), c)));
+    for (id, clip) in &project.clips {
+        if let Value::Object(fields) = json!(clip) {
+            for (field, value) in fields {
+                leaves.insert(
+                    format!("/clips/{id}/{field}"),
+                    Change {
+                        path: format!("/clips/{id}/{field}"),
+                        value,
+                        normalized: None,
+                    },
+                );
+            }
+        }
+    }
     flatten_json("/ui", &project.ui, &mut leaves);
     leaves
 }
